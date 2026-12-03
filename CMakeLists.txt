@@ -175,6 +175,11 @@ if(BUILD_TESTING)
   ament_add_pytest_test(iii_drone_simulation_lab_mocap_gateway_test
     test/test_simulated_lab_mocap_gateway.py
   )
+
+  # Its own ROS domain on this host (never a live SIM/HIL domain).
+  ament_add_pytest_test(iii_drone_simulation_charger_gripper_rates_test
+    test/test_sim_charger_gripper_rates.py
+  )
 endif()
 
 ament_package()

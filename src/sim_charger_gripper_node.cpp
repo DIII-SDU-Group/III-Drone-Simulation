@@ -43,7 +43,14 @@ public:
   SimChargerGripperNode()
   : rclcpp_lifecycle::LifecycleNode("charger_gripper", "/payload/charger_gripper")
   {
-    this->declare_parameter<double>("status_publish_rate_hz", 50.0);
+    // The real charger/gripper board publishes its status (gripper,
+    // charger, battery voltage, charging power, operating mode) at 1 Hz; the
+    // stack sees the gripper close up to about 1 s after contact.
+    this->declare_parameter<double>("status_publish_rate_hz", 1.0);
+    // The simulation itself (gripper state, charging power and PX4's
+    // simulated battery charge input, which PX4 drops after
+    // SIM_BAT_CHG_TOUT = 1 s) runs faster than the board's status.
+    this->declare_parameter<double>("sim_update_rate_hz", 50.0);
     this->declare_parameter<std::string>("px4_battery_status_topic", "/fmu/out/battery_status");
     this->declare_parameter<std::string>("px4_battery_charge_topic", "/fmu/in/sim_battery_charge");
     this->declare_parameter<double>("px4_battery_status_timeout_s", 1.0);
@@ -61,6 +68,7 @@ public:
     this->declare_parameter<double>("gz_state_timeout_s", 1.0);
 
     this->status_publish_rate_hz_ = this->get_parameter("status_publish_rate_hz").as_double();
+    this->sim_update_rate_hz_ = this->get_parameter("sim_update_rate_hz").as_double();
     this->px4_battery_status_timeout_s_ =
       this->get_parameter("px4_battery_status_timeout_s").as_double();
     this->fallback_battery_voltage_v_ =
@@ -170,22 +178,29 @@ private:
     this->charger_operating_mode_pub_->on_activate();
     this->px4_charge_pub_->on_activate();
 
-    const auto period = std::chrono::duration<double>(
-      1.0 / std::max(1.0, this->status_publish_rate_hz_));
-    this->status_timer_ = this->create_wall_timer(
-      std::chrono::duration_cast<std::chrono::nanoseconds>(period),
-      [this]() { this->PublishStatus(); });
+    const auto status_period = std::chrono::duration<double>(
+      1.0 / std::max(0.1, this->status_publish_rate_hz_));
+    const auto sim_period = std::chrono::duration<double>(
+      1.0 / std::max(1.0, this->sim_update_rate_hz_));
     this->last_update_time_ = this->now();
+    this->sim_timer_ = this->create_wall_timer(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(sim_period),
+      [this]() { this->SimulationTick(); });
+    this->status_timer_ = this->create_wall_timer(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(status_period),
+      [this]() { this->PublishStatus(); });
     this->StartGzBridge();
     RCLCPP_INFO(
-      this->get_logger(), "Simulated charger gripper active at %.2f Hz.",
-      this->status_publish_rate_hz_);
+      this->get_logger(),
+      "Simulated charger gripper active: board status at %.2f Hz, simulation at %.2f Hz.",
+      this->status_publish_rate_hz_, this->sim_update_rate_hz_);
     return CallbackReturn::SUCCESS;
   }
 
   CallbackReturn on_deactivate(const rclcpp_lifecycle::State &) override
   {
     this->status_timer_.reset();
+    this->sim_timer_.reset();
     {
       std::lock_guard<std::mutex> lock(this->gz_state_mutex_);
       this->state_ = State::Open;
@@ -209,6 +224,7 @@ private:
   CallbackReturn on_cleanup(const rclcpp_lifecycle::State &) override
   {
     this->status_timer_.reset();
+    this->sim_timer_.reset();
     this->gripper_command_srv_.reset();
     this->px4_battery_sub_.reset();
     this->gripper_status_pub_.reset();
@@ -232,6 +248,7 @@ private:
   CallbackReturn on_shutdown(const rclcpp_lifecycle::State &) override
   {
     this->status_timer_.reset();
+    this->sim_timer_.reset();
     this->charging_power_w_ = 0.0;
     return CallbackReturn::SUCCESS;
   }
@@ -538,10 +555,30 @@ private:
     this->charging_power_w_ = Clamp(this->charging_power_w_, 0.0, this->max_charging_power_w_);
   }
 
-  void PublishStatus()
+  // The simulation: gripper state, charging power and PX4's simulated
+  // battery charge input.
+  void SimulationTick()
   {
     this->UpdateStateAndPower();
 
+    bool latch_confirmed;
+    double charging_power_w;
+    {
+      std::lock_guard<std::mutex> lock(this->gz_state_mutex_);
+      latch_confirmed = this->LatchConfirmedLocked();
+      charging_power_w = this->charging_power_w_;
+    }
+    px4_msgs::msg::SimBatteryCharge charge;
+    charge.timestamp = this->now().nanoseconds() / 1000;
+    charge.charging_enabled = latch_confirmed && charging_power_w > 0.1;
+    charge.charging_power_w = charge.charging_enabled ?
+      static_cast<float>(charging_power_w) : 0.0f;
+    this->px4_charge_pub_->publish(charge);
+  }
+
+  // The board's status, at the board's rate.
+  void PublishStatus()
+  {
     State state;
     bool latched;
     double charging_power_w;
@@ -591,13 +628,6 @@ private:
       iii_drone_interfaces::msg::ChargerOperatingMode::OPERATING_MODE_OPEN;
     this->charger_operating_mode_pub_->publish(mode);
 
-    px4_msgs::msg::SimBatteryCharge charge;
-    charge.timestamp = this->now().nanoseconds() / 1000;
-    charge.charging_enabled = latch_confirmed && charging_power_w > 0.1;
-    charge.charging_power_w = charge.charging_enabled ?
-      static_cast<float>(charging_power_w) : 0.0f;
-    this->px4_charge_pub_->publish(charge);
-
     ++this->status_publish_count_;
     if (this->status_publish_count_ <= 3) {
       RCLCPP_INFO(
@@ -617,7 +647,8 @@ private:
   int64_t last_gz_log_steady_ns_{0};
   std::string latched_conductor_id_;
   mutable std::mutex gz_state_mutex_;
-  double status_publish_rate_hz_{50.0};
+  double status_publish_rate_hz_{1.0};
+  double sim_update_rate_hz_{50.0};
   double px4_battery_status_timeout_s_{1.0};
   double fallback_battery_voltage_v_{24.0};
   bool require_px4_battery_for_charging_{true};
@@ -662,6 +693,7 @@ private:
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr sim_state_pub_;
   rclcpp::Service<iii_drone_interfaces::srv::GripperCommand>::SharedPtr gripper_command_srv_;
   rclcpp::TimerBase::SharedPtr status_timer_;
+  rclcpp::TimerBase::SharedPtr sim_timer_;
 };
 
 }  // namespace iii_drone::simulation
