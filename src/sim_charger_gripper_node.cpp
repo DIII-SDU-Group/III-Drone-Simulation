@@ -372,9 +372,13 @@ private:
       return;
     }
     const bool open = request->gripper_command == Request::GRIPPER_COMMAND_OPEN;
-    RCLCPP_INFO(this->get_logger(), "Gripper command %s received.", open ? "OPEN" : "CLOSE");
+    // Set only by the GUI's Open and Close (through the Runtime API).
+    const bool operator_override = request->operator_override;
+    RCLCPP_INFO(
+      this->get_logger(), "Gripper command %s received%s.", open ? "OPEN" : "CLOSE",
+      operator_override ? " (operator override, GUI)" : "");
     const auto result = this->controller_->Request(
-      open ? safety::kCommandOpen : safety::kCommandClose, MonotonicSeconds());
+      open ? safety::kCommandOpen : safety::kCommandClose, MonotonicSeconds(), operator_override);
     response->gripper_command_response = result.code;
     response->message = result.message;
     this->PublishCommandedState();

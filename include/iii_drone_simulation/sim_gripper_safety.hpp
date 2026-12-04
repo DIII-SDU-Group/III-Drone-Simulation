@@ -11,7 +11,11 @@
 //   aircraft armed and airborne with upward thrust of at least 70 % of its
 //   hover thrust (fresh samples), or a bench override is in its window;
 // - an accepted OPEN the board still reports CLOSED is withdrawn (back to
-//   CLOSE) as soon as that gate stops holding.
+//   CLOSE) as soon as that gate stops holding;
+// - the operator's override (Request(..., operator_override = true), the
+//   GUI's Open and Close only) skips the OPEN gate with a warning naming what
+//   it overrode; an overridden OPEN is never withdrawn and stays commanded
+//   until a CLOSE. A node (re)start forgets it and adopts the board's state.
 // Times are seconds on a monotonic clock supplied by the caller.
 
 #pragma once
@@ -239,7 +243,7 @@ public:
       if (!resend_) {Send(command_, now);}
     }
     if (status == kStatusClosed) {
-      if (command_ == kCommandOpen) {
+      if (command_ == kCommandOpen && !open_override_) {
         if (auto problem = OpenGateProblem(now, true)) {
           WithdrawOpen(*problem, now);
         }
@@ -275,7 +279,8 @@ public:
     return BoardDescription(now) + " and " + *problem;
   }
 
-  Result Request(uint8_t command, double now)
+  // operator_override: the GUI's Open or Close (the operator's decision).
+  Result Request(uint8_t command, double now, bool operator_override = false)
   {
     if (command == kCommandClose) {
       open_requested_at_.reset();
@@ -295,9 +300,13 @@ public:
     }
     if (command == kCommandOpen) {
       if (!Ready()) {
-        const std::string message = "OPEN not sent: " + NotReadyReason();
+        const std::string message = std::string(operator_override ? "operator " : "") + "OPEN not sent: " +
+          NotReadyReason();
         Log(2, message);
         return {kResponseError, message};
+      }
+      if (operator_override) {
+        return OperatorOpen(now);
       }
       if (auto problem = OpenGateProblem(now)) {
         return Refuse("OPEN refused: " + *problem);
@@ -335,7 +344,7 @@ public:
       return;
     }
     if (command_ == kCommandOpen && BoardFreshStatus(now) != kStatusOpen) {
-      if (auto problem = OpenGateProblem(now, true)) {
+      if (auto problem = open_override_ ? std::optional<std::string>{} : OpenGateProblem(now, true)) {
         WithdrawOpen(*problem, now);
         return;
       }
@@ -374,6 +383,7 @@ public:
   }
 
   uint8_t command() const {return command_;}
+  bool open_override() const {return open_override_;}
   bool cable_latch_in_flight() const {return cable_latch_in_flight_;}
   const std::string & last_refusal_reason() const {return last_refusal_reason_;}
 
@@ -398,10 +408,31 @@ private:
            "the simulated charger/gripper is not active";
   }
 
-  Result AcceptOpen(double now)
+  Result OperatorOpen(double now)
+  {
+    const auto problem = OpenGateProblem(now);
+    const std::string message = problem ?
+      "OPEN sent as an operator override (GUI); overrode: " + *problem :
+      std::string("OPEN sent as an operator override (GUI); the OPEN gate holds");
+    if (problem) {
+      Log(1, "OPERATOR OVERRIDE: OPEN commanded from the GUI; overrode: " + *problem + ".");
+    } else {
+      Log(0, message + ".");
+    }
+    auto result = AcceptOpen(now, true);
+    if (result.code == kResponseSuccess) {
+      result.message = message;
+    }
+    return result;
+  }
+
+  Result AcceptOpen(double now, bool override_gate = false)
   {
     const bool board_open = BoardFreshStatus(now) == kStatusOpen;
     SetCommand(kCommandOpen, now);
+    if (override_gate) {
+      open_override_ = true;
+    }
     if (board_open) {open_requested_at_.reset();} else {open_requested_at_ = now;}
     open_verification_failed_ = false;
     if (!Send(kCommandOpen, now)) {
@@ -435,6 +466,10 @@ private:
       last_command_time_ = now;
       dirty_ = true;
     }
+    if (command != kCommandOpen) {
+      // Only a CLOSE ends an operator's OPEN.
+      open_override_ = false;
+    }
     command_ = command;
   }
 
@@ -463,6 +498,8 @@ private:
   std::optional<double> bench_until_;
   std::string last_refusal_reason_;
   bool cable_latch_in_flight_{false};
+  // The commanded OPEN is the operator's override: never withdrawn.
+  bool open_override_{false};
   bool dirty_{true};
 };
 

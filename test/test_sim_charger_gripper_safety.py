@@ -167,9 +167,11 @@ class Harness:
         request.transition = Transition(id=transition_id)
         assert self.call(self.change_state, request).success, "".join(self.output[-50:])
 
-    def command(self, open_):
+    def command(self, open_, *, operator_override=False):
         request = GripperCommand.Request()
         request.gripper_command = 0 if open_ else 1
+        if operator_override:  # the GUI's Open and Close (through the Runtime API)
+            request.operator_override = True
         return self.call(self.gripper, request)
 
     def wait_commanded(self, predicate, timeout=6.0):
@@ -228,3 +230,38 @@ def test_restarts_on_the_cable_never_command_open_and_open_needs_flight(env):
     time.sleep(0.5)
     assert h.latch.since(mark) == ["open"]
     h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_OPEN and s.board_status == 0)
+
+
+def test_the_guis_operator_override_releases_on_the_cable_and_a_restart_adopts_close(env):
+    h = env
+    h.start()
+    h.transition(Transition.TRANSITION_CONFIGURE)
+    h.transition(Transition.TRANSITION_ACTIVATE)
+    h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_CLOSE and s.board_status == 1)
+
+    # A restart while perched (Supervision's respawn): the latch holds, CLOSE adopted, no OPEN.
+    h.stop(signal.SIGKILL)
+    h.start()
+    h.transition(Transition.TRANSITION_CONFIGURE)
+    h.transition(Transition.TRANSITION_ACTIVATE)
+    h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_CLOSE and s.board_status == 1)
+    assert h.latch.latched and "open" not in h.latch.since()
+    assert "adopted the board's state as the commanded state: close" in "".join(h.output)
+
+    # Without the override (mission trees, the MCP, the CLI): refused.
+    refused = h.command(True)
+    assert refused.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_REFUSED
+    assert h.latch.latched and "open" not in h.latch.since()
+
+    # The GUI's Open, disarmed on the cable: accepted, with the override WARN.
+    accepted = h.command(True, operator_override=True)
+    assert accepted.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_SUCCESS, accepted.message
+    assert "operator override" in accepted.message and "disarmed" in accepted.message
+    time.sleep(0.5)
+    assert "open" in h.latch.since() and not h.latch.latched
+    h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_OPEN and s.board_status == 0)
+    time.sleep(1.5)
+    assert h.commanded[-1].command == GripperCommandState.COMMAND_OPEN
+    assert "withdrawn" not in h.commanded[-1].last_refusal_reason
+    output = "".join(h.output)
+    assert "OPERATOR OVERRIDE" in output, output[-3000:]
