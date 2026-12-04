@@ -1,0 +1,230 @@
+"""The simulated charger/gripper never commands OPEN by itself.
+
+Runs sim_charger_gripper_node against a fake Gazebo latch: gz-transport
+publishers and subscribers only (no Gazebo server, no PX4), in a gz partition
+and ROS domain of their own. The fake latch reports armed/latched like the
+plugin and records every command the node sends ("open" / "armed").
+"""
+
+import os
+import signal
+import subprocess
+import threading
+import time
+import uuid
+
+import pytest
+
+rclpy = pytest.importorskip("rclpy")
+gz_transport = pytest.importorskip("gz.transport13")
+from gz.msgs10.stringmsg_pb2 import StringMsg  # noqa: E402
+from ament_index_python.packages import get_package_prefix  # noqa: E402
+from lifecycle_msgs.msg import Transition  # noqa: E402
+from lifecycle_msgs.srv import ChangeState, GetState  # noqa: E402
+from rclpy.executors import MultiThreadedExecutor  # noqa: E402
+from rclpy.qos import (  # noqa: E402
+    QoSDurabilityPolicy,
+    QoSHistoryPolicy,
+    QoSProfile,
+    QoSReliabilityPolicy,
+    qos_profile_sensor_data,
+)
+from iii_drone_interfaces.msg import GripperCommandState  # noqa: E402
+from iii_drone_interfaces.srv import GripperCommand  # noqa: E402
+from px4_msgs.msg import VehicleLandDetected, VehicleLocalPositionSetpoint, VehicleStatus  # noqa: E402
+
+DOMAIN = "88"  # away from a running SIM and the rates test
+NODE = "/payload/charger_gripper/charger_gripper"
+
+
+class FakeLatch:
+    def __init__(self):
+        self.node = gz_transport.Node()
+        self.commands: list[tuple[float, str]] = []
+        self.armed = True
+        self.latched = True
+        self.publisher = self.node.advertise("/sim/charger_gripper/state", StringMsg)
+        self.node.subscribe(StringMsg, "/sim/charger_gripper/command", self._on_command)
+        self.closed = False
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _on_command(self, msg):
+        self.commands.append((time.monotonic(), msg.data))
+        if msg.data == "open":
+            self.armed = self.latched = False
+        elif msg.data == "armed":
+            self.armed = True
+
+    def _run(self):
+        while not self.closed:
+            msg = StringMsg()
+            msg.data = (f"armed={int(self.armed)};triggered={int(self.latched)};"
+                        f"latched={int(self.latched)};conductor=test_conductor")
+            self.publisher.publish(msg)
+            time.sleep(0.05)
+
+    def since(self, mark=0.0):
+        return [command for when, command in self.commands if when >= mark]
+
+    def close(self):
+        self.closed = True
+        self.thread.join(timeout=2.0)
+
+
+@pytest.fixture
+def env():
+    os.environ["ROS_DOMAIN_ID"] = DOMAIN
+    os.environ["ROS_AUTOMATIC_DISCOVERY_RANGE"] = "LOCALHOST"
+    os.environ["GZ_PARTITION"] = f"iii_gripper_test_{uuid.uuid4().hex[:8]}"
+    os.environ["GZ_IP"] = "127.0.0.1"
+    rclpy.init()
+    latch = FakeLatch()
+    node = rclpy.create_node("sim_charger_gripper_safety_test")
+    executor = MultiThreadedExecutor()
+    executor.add_node(node)
+    spinner = threading.Thread(target=executor.spin, daemon=True)
+    spinner.start()
+    harness = Harness(node, latch)
+    yield harness
+    harness.stop()
+    latch.close()
+    executor.shutdown()
+    node.destroy_node()
+    rclpy.shutdown()
+
+
+class Harness:
+    def __init__(self, node, latch):
+        self.node = node
+        self.latch = latch
+        self.process = None
+        self.px4 = "ground"
+        latched = QoSProfile(reliability=QoSReliabilityPolicy.RELIABLE,
+                             durability=QoSDurabilityPolicy.TRANSIENT_LOCAL,
+                             history=QoSHistoryPolicy.KEEP_LAST, depth=1)
+        self.commanded = []
+        node.create_subscription(GripperCommandState, "/payload/charger_gripper/gripper_commanded",
+                                 self.commanded.append, latched)
+        self.status_pub = node.create_publisher(VehicleStatus, "/fmu/out/vehicle_status_v1", qos_profile_sensor_data)
+        self.land_pub = node.create_publisher(VehicleLandDetected, "/fmu/out/vehicle_land_detected", qos_profile_sensor_data)
+        self.setpoint_pub = node.create_publisher(
+            VehicleLocalPositionSetpoint, "/fmu/out/vehicle_local_position_setpoint", qos_profile_sensor_data)
+        node.create_timer(0.05, self._publish_px4)
+        self.change_state = None
+        self.gripper = None
+
+    def _publish_px4(self):
+        status, land, setpoint = VehicleStatus(), VehicleLandDetected(), VehicleLocalPositionSetpoint()
+        if self.px4 == "flying":
+            status.arming_state = 2
+            setpoint.thrust = [0.0, 0.0, -0.8]
+            setpoint.acceleration = [0.0, 0.0, -0.5]
+        else:
+            status.arming_state = 1
+            land.landed = land.maybe_landed = land.ground_contact = True
+            setpoint.thrust = [0.0, 0.0, -0.12]
+            setpoint.acceleration = [0.0, 0.0, 100.0]
+        self.status_pub.publish(status)
+        self.land_pub.publish(land)
+        self.setpoint_pub.publish(setpoint)
+
+    def start(self):
+        executable = os.path.join(
+            get_package_prefix("iii_drone_simulation"), "lib", "iii_drone_simulation", "sim_charger_gripper_node")
+        self.process = subprocess.Popen([executable], env=dict(os.environ),
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.output = []
+        self.commanded.clear()  # only this process's commanded state counts
+        threading.Thread(target=lambda: self.output.extend(self.process.stdout), daemon=True).start()
+        for client in (self.change_state, self.gripper):
+            if client is not None:
+                self.node.destroy_client(client)
+        self.change_state = self.node.create_client(ChangeState, f"{NODE}/change_state")
+        self.gripper = self.node.create_client(GripperCommand, "/payload/charger_gripper/gripper_command")
+        get_state = self.node.create_client(GetState, f"{NODE}/get_state")
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            if get_state.wait_for_service(timeout_sec=1.0):
+                result = self.call(get_state, GetState.Request(), timeout=1.0, required=False)
+                if result is not None and result.current_state.label == "unconfigured":
+                    break
+        else:
+            raise AssertionError("the simulated node did not come up")
+        self.node.destroy_client(get_state)
+
+    def call(self, client, request, timeout=10.0, required=True):
+        future = client.call_async(request)
+        deadline = time.monotonic() + timeout
+        while not future.done() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        if required:
+            assert future.done(), "".join(self.output[-50:])
+        return future.result() if future.done() else None
+
+    def transition(self, transition_id):
+        request = ChangeState.Request()
+        request.transition = Transition(id=transition_id)
+        assert self.call(self.change_state, request).success, "".join(self.output[-50:])
+
+    def command(self, open_):
+        request = GripperCommand.Request()
+        request.gripper_command = 0 if open_ else 1
+        return self.call(self.gripper, request)
+
+    def wait_commanded(self, predicate, timeout=6.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.commanded and predicate(self.commanded[-1]):
+                return self.commanded[-1]
+            time.sleep(0.05)
+        raise AssertionError(f"last commanded state {self.commanded[-1:]}\n{''.join(self.output[-50:])}")
+
+    def stop(self, sig=signal.SIGTERM):
+        if self.process is not None and self.process.poll() is None:
+            self.process.send_signal(sig)
+            self.process.wait(timeout=10.0)
+        time.sleep(0.5)
+
+
+def test_restarts_on_the_cable_never_command_open_and_open_needs_flight(env):
+    h = env
+    h.start()
+    h.transition(Transition.TRANSITION_CONFIGURE)
+    h.transition(Transition.TRANSITION_ACTIVATE)
+    h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_CLOSE and s.board_status == 1)
+    assert "open" not in h.latch.since()
+
+    # Disarmed on the cable: OPEN refused with its reason.
+    response = h.command(True)
+    assert response.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_REFUSED
+    assert "CLOSED" in response.message and "disarmed" in response.message
+
+    # Lifecycle cycles: deactivate (used to release the latch), cleanup, configure.
+    for transitions in ([Transition.TRANSITION_DEACTIVATE, Transition.TRANSITION_ACTIVATE],
+                        [Transition.TRANSITION_DEACTIVATE, Transition.TRANSITION_CLEANUP,
+                         Transition.TRANSITION_CONFIGURE, Transition.TRANSITION_ACTIVATE]):
+        for transition_id in transitions:
+            h.transition(transition_id)
+            time.sleep(0.3)
+        time.sleep(1.5)
+        assert h.latch.latched and "open" not in h.latch.since()
+
+    # Process restarts (crash and stop) while latched.
+    for sig in (signal.SIGKILL, signal.SIGTERM):
+        h.stop(sig)
+        h.start()
+        h.transition(Transition.TRANSITION_CONFIGURE)
+        h.transition(Transition.TRANSITION_ACTIVATE)
+        h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_CLOSE and s.board_status == 1)
+        assert h.latch.latched and "open" not in h.latch.since()
+
+    # Leave Cable: armed, airborne with upward thrust: OPEN accepted.
+    h.px4 = "flying"
+    time.sleep(0.5)
+    mark = time.monotonic()
+    accepted = h.command(True)
+    assert accepted.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_SUCCESS, accepted.message
+    time.sleep(0.5)
+    assert h.latch.since(mark) == ["open"]
+    h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_OPEN and s.board_status == 0)

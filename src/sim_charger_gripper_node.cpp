@@ -5,9 +5,11 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <gz/msgs/stringmsg.pb.h>
 #include <gz/transport/Node.hh>
@@ -19,10 +21,19 @@
 
 #include <iii_drone_interfaces/msg/charger_operating_mode.hpp>
 #include <iii_drone_interfaces/msg/charger_status.hpp>
+#include <iii_drone_interfaces/msg/combined_drone_awareness.hpp>
+#include <iii_drone_interfaces/msg/gripper_command_state.hpp>
 #include <iii_drone_interfaces/msg/gripper_status.hpp>
+#include <iii_drone_interfaces/msg/mission_mode_status.hpp>
+#include <iii_drone_interfaces/srv/gripper_bench_open.hpp>
 #include <iii_drone_interfaces/srv/gripper_command.hpp>
 #include <px4_msgs/msg/battery_status.hpp>
 #include <px4_msgs/msg/sim_battery_charge.hpp>
+#include <px4_msgs/msg/vehicle_land_detected.hpp>
+#include <px4_msgs/msg/vehicle_local_position_setpoint.hpp>
+#include <px4_msgs/msg/vehicle_status.hpp>
+
+#include <iii_drone_simulation/sim_gripper_safety.hpp>
 
 namespace iii_drone::simulation
 {
@@ -34,6 +45,13 @@ double Clamp(const double value, const double lo, const double hi)
 {
   return std::max(lo, std::min(value, hi));
 }
+
+double MonotonicSeconds()
+{
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+namespace safety = iii_drone::simulation::gripper_safety;
 
 }  // namespace
 
@@ -143,6 +161,64 @@ private:
           this->have_battery_ = true;
         });
 
+    this->gripper_commanded_pub_ =
+      this->create_publisher<iii_drone_interfaces::msg::GripperCommandState>(
+        "gripper_commanded", rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local());
+
+    // The OPEN gate's inputs (PX4's uXRCE-DDS topics are best effort) and the
+    // bench override's (Core's awareness, the latched mission status).
+    auto px4_sensor_qos = rclcpp::SensorDataQoS();
+    this->vehicle_status_sub_ = this->create_subscription<px4_msgs::msg::VehicleStatus>(
+      "/fmu/out/vehicle_status_v1", px4_sensor_qos,
+      [this](const px4_msgs::msg::VehicleStatus::SharedPtr msg) {
+        this->px4_.OnVehicleStatus(msg->arming_state, MonotonicSeconds());
+      });
+    this->land_detected_sub_ = this->create_subscription<px4_msgs::msg::VehicleLandDetected>(
+      "/fmu/out/vehicle_land_detected", px4_sensor_qos,
+      [this](const px4_msgs::msg::VehicleLandDetected::SharedPtr msg) {
+        this->px4_.OnLandDetected(
+          msg->landed, msg->maybe_landed, msg->ground_contact, msg->freefall, MonotonicSeconds());
+      });
+    this->position_setpoint_sub_ =
+      this->create_subscription<px4_msgs::msg::VehicleLocalPositionSetpoint>(
+      "/fmu/out/vehicle_local_position_setpoint", px4_sensor_qos,
+      [this](const px4_msgs::msg::VehicleLocalPositionSetpoint::SharedPtr msg) {
+        this->px4_.OnPositionSetpoint(msg->thrust[2], msg->acceleration[2], MonotonicSeconds());
+      });
+    this->awareness_sub_ = this->create_subscription<iii_drone_interfaces::msg::CombinedDroneAwareness>(
+      "/control/maneuver_controller/combined_drone_awareness", 10,
+      [this](const iii_drone_interfaces::msg::CombinedDroneAwareness::SharedPtr msg) {
+        this->awareness_location_ = msg->drone_location;
+        this->awareness_time_ = MonotonicSeconds();
+      });
+    this->mission_status_sub_ = this->create_subscription<iii_drone_interfaces::msg::MissionModeStatus>(
+      "/mission/status", rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local(),
+      [this](const iii_drone_interfaces::msg::MissionModeStatus::SharedPtr msg) {
+        std::vector<std::string> active;
+        for (const auto & mode : msg->modes) {
+          if (mode.active || mode.tree_running) {
+            active.push_back(mode.mode_key);
+          }
+        }
+        this->active_mission_modes_ = active;
+      });
+
+    // A fresh commanded state: unknown until the first board status (with
+    // a fresh Gazebo latch state) after activation sets it.
+    this->controller_ = std::make_unique<safety::GripperController>(
+      [this](const std::string & command) {return this->WriteGripperCommand(command);},
+      &this->px4_,
+      [this](int level, const std::string & message) {
+        if (level >= 2) {
+          RCLCPP_ERROR(this->get_logger(), "Charger/gripper: %s", message.c_str());
+        } else if (level == 1) {
+          RCLCPP_WARN(this->get_logger(), "Charger/gripper: %s", message.c_str());
+        } else {
+          RCLCPP_INFO(this->get_logger(), "Charger/gripper: %s", message.c_str());
+        }
+      },
+      false);
+
     this->gripper_command_srv_ =
       this->create_service<iii_drone_interfaces::srv::GripperCommand>(
         "gripper_command",
@@ -150,6 +226,14 @@ private:
           const std::shared_ptr<iii_drone_interfaces::srv::GripperCommand::Request> request,
           std::shared_ptr<iii_drone_interfaces::srv::GripperCommand::Response> response) {
           this->HandleGripperCommand(request, response);
+        });
+    this->bench_open_srv_ =
+      this->create_service<iii_drone_interfaces::srv::GripperBenchOpen>(
+        "bench_open",
+        [this](
+          const std::shared_ptr<iii_drone_interfaces::srv::GripperBenchOpen::Request> request,
+          std::shared_ptr<iii_drone_interfaces::srv::GripperBenchOpen::Response> response) {
+          this->HandleBenchOpen(request, response);
         });
 
     this->state_ = State::Open;
@@ -177,6 +261,9 @@ private:
     this->charger_status_pub_->on_activate();
     this->charger_operating_mode_pub_->on_activate();
     this->px4_charge_pub_->on_activate();
+    this->gripper_commanded_pub_->on_activate();
+    // Nothing is commanded until the board's first status after activation.
+    this->controller_->LinkOpened(MonotonicSeconds());
 
     const auto status_period = std::chrono::duration<double>(
       1.0 / std::max(0.1, this->status_publish_rate_hz_));
@@ -189,6 +276,14 @@ private:
     this->status_timer_ = this->create_wall_timer(
       std::chrono::duration_cast<std::chrono::nanoseconds>(status_period),
       [this]() { this->PublishStatus(); });
+    // The real node's command period: withdraws an unconfirmed OPEN.
+    this->command_timer_ = this->create_wall_timer(
+      std::chrono::milliseconds(500), [this]() {
+        this->controller_->Tick(MonotonicSeconds());
+        this->PublishCommandedStateIfDirty();
+      });
+    this->commanded_state_timer_ = this->create_wall_timer(
+      std::chrono::seconds(1), [this]() { this->PublishCommandedState(); });
     this->StartGzBridge();
     RCLCPP_INFO(
       this->get_logger(),
@@ -199,17 +294,13 @@ private:
 
   CallbackReturn on_deactivate(const rclcpp_lifecycle::State &) override
   {
+    // Stop commanding; command no state change (the gripper stays as it is,
+    // like the real board).
     this->status_timer_.reset();
     this->sim_timer_.reset();
-    {
-      std::lock_guard<std::mutex> lock(this->gz_state_mutex_);
-      this->state_ = State::Open;
-      this->latched_ = false;
-      this->triggered_ = false;
-      this->charging_power_w_ = 0.0;
-    }
-    this->last_gz_state_steady_ns_.store(0);
-    this->SendGzCommand("open");
+    this->command_timer_.reset();
+    this->commanded_state_timer_.reset();
+    this->controller_->LinkClosed(MonotonicSeconds());
 
     this->gripper_status_pub_->on_deactivate();
     this->battery_voltage_pub_->on_deactivate();
@@ -218,6 +309,7 @@ private:
     this->charger_status_pub_->on_deactivate();
     this->charger_operating_mode_pub_->on_deactivate();
     this->px4_charge_pub_->on_deactivate();
+    this->gripper_commanded_pub_->on_deactivate();
     return CallbackReturn::SUCCESS;
   }
 
@@ -225,7 +317,17 @@ private:
   {
     this->status_timer_.reset();
     this->sim_timer_.reset();
+    this->command_timer_.reset();
+    this->commanded_state_timer_.reset();
     this->gripper_command_srv_.reset();
+    this->bench_open_srv_.reset();
+    this->controller_.reset();
+    this->gripper_commanded_pub_.reset();
+    this->vehicle_status_sub_.reset();
+    this->land_detected_sub_.reset();
+    this->position_setpoint_sub_.reset();
+    this->awareness_sub_.reset();
+    this->mission_status_sub_.reset();
     this->px4_battery_sub_.reset();
     this->gripper_status_pub_.reset();
     this->battery_voltage_pub_.reset();
@@ -247,8 +349,11 @@ private:
 
   CallbackReturn on_shutdown(const rclcpp_lifecycle::State &) override
   {
+    // Nothing is commanded on shutdown.
     this->status_timer_.reset();
     this->sim_timer_.reset();
+    this->command_timer_.reset();
+    this->commanded_state_timer_.reset();
     this->charging_power_w_ = 0.0;
     return CallbackReturn::SUCCESS;
   }
@@ -257,9 +362,59 @@ private:
     const std::shared_ptr<iii_drone_interfaces::srv::GripperCommand::Request> request,
     std::shared_ptr<iii_drone_interfaces::srv::GripperCommand::Response> response)
   {
-    if (request->gripper_command ==
-      iii_drone_interfaces::srv::GripperCommand::Request::GRIPPER_COMMAND_OPEN)
+    using Request = iii_drone_interfaces::srv::GripperCommand::Request;
+    if (request->gripper_command != Request::GRIPPER_COMMAND_OPEN &&
+      request->gripper_command != Request::GRIPPER_COMMAND_CLOSE)
     {
+      response->gripper_command_response =
+        iii_drone_interfaces::srv::GripperCommand::Response::GRIPPER_COMMAND_RESPONSE_INVALID_COMMAND;
+      response->message = "invalid gripper command";
+      return;
+    }
+    const bool open = request->gripper_command == Request::GRIPPER_COMMAND_OPEN;
+    RCLCPP_INFO(this->get_logger(), "Gripper command %s received.", open ? "OPEN" : "CLOSE");
+    const auto result = this->controller_->Request(
+      open ? safety::kCommandOpen : safety::kCommandClose, MonotonicSeconds());
+    response->gripper_command_response = result.code;
+    response->message = result.message;
+    this->PublishCommandedState();
+  }
+
+  void HandleBenchOpen(
+    const std::shared_ptr<iii_drone_interfaces::srv::GripperBenchOpen::Request> request,
+    std::shared_ptr<iii_drone_interfaces::srv::GripperBenchOpen::Response> response)
+  {
+    const std::string requested_by = request->requested_by.empty() ? "unknown" : request->requested_by;
+    RCLCPP_WARN(this->get_logger(), "Bench OPEN requested by %s.", requested_by.c_str());
+    if (request->confirmation != iii_drone_interfaces::srv::GripperBenchOpen::Request::CONFIRMATION) {
+      response->response = iii_drone_interfaces::srv::GripperBenchOpen::Response::RESPONSE_REFUSED;
+      response->message = "bench OPEN refused: the confirmation does not match";
+      RCLCPP_ERROR(this->get_logger(), "%s", response->message.c_str());
+      return;
+    }
+    const double now = MonotonicSeconds();
+    std::optional<double> awareness_age;
+    if (this->awareness_time_) {
+      awareness_age = now - *this->awareness_time_;
+    }
+    const auto result = this->controller_->BenchOpen(
+      safety::BenchContextProblem(this->awareness_location_, awareness_age, this->active_mission_modes_),
+      now);
+    if (result.code == safety::kResponseSuccess) {
+      RCLCPP_ERROR(
+        this->get_logger(),
+        "BENCH OVERRIDE by %s: OPEN commanded on a disarmed, landed aircraft "
+        "(CLI iii payload gripper open --bench).", requested_by.c_str());
+    }
+    response->response = result.code;
+    response->message = result.message;
+    this->PublishCommandedState();
+  }
+
+  // The controller's writer: the Gazebo latch command.
+  bool WriteGripperCommand(const std::string & command)
+  {
+    if (command == "open") {
       {
         std::lock_guard<std::mutex> lock(this->gz_state_mutex_);
         this->state_ = State::Open;
@@ -267,33 +422,48 @@ private:
         this->triggered_ = false;
         this->charging_power_w_ = 0.0;
       }
-      RCLCPP_INFO(this->get_logger(), "Gripper command OPEN: clearing latch and disarming Gazebo latch.");
-      response->gripper_command_response =
-        this->SendGzCommand("open") ?
-        iii_drone_interfaces::srv::GripperCommand::Response::GRIPPER_COMMAND_RESPONSE_SUCCESS :
-        iii_drone_interfaces::srv::GripperCommand::Response::GRIPPER_COMMAND_RESPONSE_ERROR;
-      return;
+      RCLCPP_INFO(this->get_logger(), "Gripper OPEN: clearing latch and disarming Gazebo latch.");
+      return this->SendGzCommand("open");
     }
-
-    if (request->gripper_command ==
-      iii_drone_interfaces::srv::GripperCommand::Request::GRIPPER_COMMAND_CLOSE)
     {
-      {
-        std::lock_guard<std::mutex> lock(this->gz_state_mutex_);
-        if (this->state_ == State::Open) {
-          this->state_ = State::ArmedToClose;
-        }
+      std::lock_guard<std::mutex> lock(this->gz_state_mutex_);
+      if (this->state_ == State::Open) {
+        this->state_ = State::ArmedToClose;
       }
-      RCLCPP_INFO(this->get_logger(), "Gripper command CLOSE: arming Gazebo latch.");
-      response->gripper_command_response =
-        this->SendGzCommand("armed") ?
-        iii_drone_interfaces::srv::GripperCommand::Response::GRIPPER_COMMAND_RESPONSE_SUCCESS :
-        iii_drone_interfaces::srv::GripperCommand::Response::GRIPPER_COMMAND_RESPONSE_ERROR;
+    }
+    RCLCPP_INFO(this->get_logger(), "Gripper CLOSE: arming Gazebo latch.");
+    return this->SendGzCommand("armed");
+  }
+
+  void PublishCommandedState()
+  {
+    if (!this->controller_ || !this->gripper_commanded_pub_ ||
+      !this->gripper_commanded_pub_->is_activated())
+    {
       return;
     }
+    const double now_mono = MonotonicSeconds();
+    const auto now = this->now();
+    const auto state = this->controller_->State(now_mono);
+    iii_drone_interfaces::msg::GripperCommandState msg;
+    msg.stamp = now;
+    msg.command = state.command;
+    if (state.last_command_time) {
+      msg.last_command_time =
+        now - rclcpp::Duration::from_seconds(std::max(0.0, now_mono - *state.last_command_time));
+    }
+    msg.board_status = state.board_status;
+    msg.board_frame_age_s = static_cast<float>(state.board_frame_age_s);
+    msg.last_refusal_reason = state.last_refusal_reason;
+    this->gripper_commanded_pub_->publish(msg);
+    this->controller_->TakeDirty();
+  }
 
-    response->gripper_command_response =
-      iii_drone_interfaces::srv::GripperCommand::Response::GRIPPER_COMMAND_RESPONSE_INVALID_COMMAND;
+  void PublishCommandedStateIfDirty()
+  {
+    if (this->controller_ && this->controller_->TakeDirty()) {
+      this->PublishCommandedState();
+    }
   }
 
   void OnGzState(const gz::msgs::StringMsg & msg)
@@ -479,6 +649,17 @@ private:
     return this->BatteryVoltage() >= this->fully_charged_voltage_v_;
   }
 
+  bool GzStateFresh() const
+  {
+    const auto last_state_ns = this->last_gz_state_steady_ns_.load();
+    if (last_state_ns <= 0) {
+      return false;
+    }
+    const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+    return static_cast<double>(now_ns - last_state_ns) / 1e9 <= this->gz_state_timeout_s_;
+  }
+
   bool LatchConfirmed() const
   {
     std::lock_guard<std::mutex> lock(this->gz_state_mutex_);
@@ -514,6 +695,13 @@ private:
     }
 
     if (latch_confirmed && this->state_ == State::ArmedToClose) {
+      this->state_ = State::Latched;
+    }
+
+    // Restarted while latched (the plugin keeps its latch): keep charging.
+    if (latch_confirmed && this->state_ == State::Open && this->controller_ &&
+      this->controller_->command() == safety::kCommandClose)
+    {
       this->state_ = State::Latched;
     }
 
@@ -595,7 +783,13 @@ private:
       latch_confirmed ?
       iii_drone_interfaces::msg::GripperStatus::GRIPPER_STATUS_CLOSED :
       iii_drone_interfaces::msg::GripperStatus::GRIPPER_STATUS_OPEN;
+    // A board status frame only with a fresh Gazebo latch state; without one
+    // the published OPEN says nothing and the commanded state is not set.
+    if (this->GzStateFresh()) {
+      this->controller_->BoardFrame(gripper_status.gripper_status, MonotonicSeconds());
+    }
     this->gripper_status_pub_->publish(gripper_status);
+    this->PublishCommandedStateIfDirty();
 
     std_msgs::msg::Float32 battery_voltage;
     battery_voltage.data = static_cast<float>(this->BatteryVoltage());
@@ -692,8 +886,23 @@ private:
   rclcpp::Subscription<px4_msgs::msg::BatteryStatus>::SharedPtr px4_battery_sub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr sim_state_pub_;
   rclcpp::Service<iii_drone_interfaces::srv::GripperCommand>::SharedPtr gripper_command_srv_;
+  rclcpp::Service<iii_drone_interfaces::srv::GripperBenchOpen>::SharedPtr bench_open_srv_;
+  rclcpp_lifecycle::LifecyclePublisher<iii_drone_interfaces::msg::GripperCommandState>::SharedPtr
+    gripper_commanded_pub_;
+  rclcpp::Subscription<px4_msgs::msg::VehicleStatus>::SharedPtr vehicle_status_sub_;
+  rclcpp::Subscription<px4_msgs::msg::VehicleLandDetected>::SharedPtr land_detected_sub_;
+  rclcpp::Subscription<px4_msgs::msg::VehicleLocalPositionSetpoint>::SharedPtr position_setpoint_sub_;
+  rclcpp::Subscription<iii_drone_interfaces::msg::CombinedDroneAwareness>::SharedPtr awareness_sub_;
+  rclcpp::Subscription<iii_drone_interfaces::msg::MissionModeStatus>::SharedPtr mission_status_sub_;
+  safety::Px4State px4_;
+  std::unique_ptr<safety::GripperController> controller_;
+  std::optional<uint8_t> awareness_location_;
+  std::optional<double> awareness_time_;
+  std::optional<std::vector<std::string>> active_mission_modes_;
   rclcpp::TimerBase::SharedPtr status_timer_;
   rclcpp::TimerBase::SharedPtr sim_timer_;
+  rclcpp::TimerBase::SharedPtr command_timer_;
+  rclcpp::TimerBase::SharedPtr commanded_state_timer_;
 };
 
 }  // namespace iii_drone::simulation

@@ -68,6 +68,7 @@ install(TARGETS depth_cam_to_mmwave DESTINATION lib/${PROJECT_NAME})
 
 add_executable(sim_charger_gripper_node src/sim_charger_gripper_node.cpp)
 target_compile_features(sim_charger_gripper_node PRIVATE cxx_std_17)
+target_include_directories(sim_charger_gripper_node PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 ament_target_dependencies(sim_charger_gripper_node
   rclcpp
   rclcpp_lifecycle
@@ -164,6 +165,13 @@ if(BUILD_TESTING)
     target_include_directories(iii_drone_simulation_charger_gripper_jaws_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(iii_drone_simulation_charger_gripper_jaws_test gz-math7::core)
   endif()
+  ament_add_gtest(iii_drone_simulation_sim_gripper_safety_test
+    test/sim_gripper_safety_test.cpp
+  )
+  if(TARGET iii_drone_simulation_sim_gripper_safety_test)
+    target_compile_features(iii_drone_simulation_sim_gripper_safety_test PRIVATE cxx_std_17)
+    target_include_directories(iii_drone_simulation_sim_gripper_safety_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  endif()
   find_package(ament_cmake_pytest REQUIRED)
 
   ament_add_pytest_test(iii_drone_simulation_launch_smoke_test
@@ -179,6 +187,14 @@ if(BUILD_TESTING)
   # Its own ROS domain on this host (never a live SIM/HIL domain).
   ament_add_pytest_test(iii_drone_simulation_charger_gripper_rates_test
     test/test_sim_charger_gripper_rates.py
+  )
+
+  # The simulated node against a fake Gazebo latch (gz-transport only, no
+  # Gazebo server): lifecycle cycles and restarts never command OPEN, the
+  # OPEN gate and the commanded state.
+  ament_add_pytest_test(iii_drone_simulation_charger_gripper_safety_test
+    test/test_sim_charger_gripper_safety.py
+    TIMEOUT 240
   )
 endif()
 
