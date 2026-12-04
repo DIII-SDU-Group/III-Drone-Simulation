@@ -421,6 +421,20 @@ def test_sim_airframe_endurance_covers_full_inspection_acceptance_cycle():
     assert "param set-default SIM_BAT_DRAIN 300" in airframe_path.read_text()
 
 
+def test_sim_battery_drains_to_px4_low_warning_but_not_critical():
+    """field-endurance-hover ends on PX4's low-battery warning (15 %)."""
+    airframe_path = (
+        PACKAGE_ROOT
+        / "Gazebo-simulation-assets"
+        / "init.d-posix_airframes"
+        / "99999_gz_d4s_dc_drone"
+    )
+
+    text = airframe_path.read_text()
+    assert "param set-default SIM_BAT_MIN_PCT 10" in text
+    assert "SIM_BAT_MIN_PCT 20" not in text
+
+
 def test_asset_airframe_matches_px4_romfs_copy():
     asset_airframe = (
         PACKAGE_ROOT
