@@ -45,6 +45,9 @@ constexpr uint8_t kResponseError = 2;
 constexpr uint8_t kResponseRefused = 4;
 
 constexpr double kBoardFrameMaxAgeS = 2.5;
+// The board's OPEN opens the gate only when confirmed (gripper_safety.py).
+constexpr int kBoardOpenConfirmFrames = 2;
+constexpr double kBoardOpenConfirmSpanS = 0.9;
 constexpr double kOpenConfirmTimeoutS = 2.5;
 constexpr double kPx4StatusMaxAgeS = 2.5;
 constexpr double kPx4LandMaxAgeS = 2.5;
@@ -226,9 +229,32 @@ public:
     return board_status_;
   }
 
+  /**
+   * The board's OPEN, confirmed: kBoardOpenConfirmFrames consecutive fresh
+   * OPEN frames over at least kBoardOpenConfirmSpanS (the real node's rule:
+   * one frame is not trusted).
+   */
+  bool BoardOpenConfirmed(double now) const
+  {
+    return BoardFreshStatus(now) == kStatusOpen && open_run_since_ && last_frame_time_ &&
+           open_run_frames_ >= kBoardOpenConfirmFrames &&
+           *last_frame_time_ - *open_run_since_ >= kBoardOpenConfirmSpanS;
+  }
+
   void BoardFrame(uint8_t status, double now)
   {
     const bool changed = !board_status_ || *board_status_ != status || !frame_since_link_;
+    const bool gap = !last_frame_time_ || now - *last_frame_time_ > kBoardFrameMaxAgeS;
+    if (status == kStatusOpen) {
+      if (gap || !board_status_ || *board_status_ != kStatusOpen || !open_run_since_) {
+        open_run_since_ = now;
+        open_run_frames_ = 0;
+      }
+      ++open_run_frames_;
+    } else {
+      open_run_since_.reset();
+      open_run_frames_ = 0;
+    }
     board_status_ = status;
     last_frame_time_ = now;
     frame_since_link_ = true;
@@ -266,7 +292,7 @@ public:
 
   std::optional<std::string> OpenGateProblem(double now, bool include_bench = false) const
   {
-    if (BoardFreshStatus(now) == kStatusOpen) {
+    if (BoardOpenConfirmed(now)) {
       return std::nullopt;
     }
     if (include_bench && bench_until_ && now <= *bench_until_) {
@@ -491,6 +517,8 @@ private:
   std::optional<double> last_command_time_;
   std::optional<uint8_t> board_status_;
   std::optional<double> last_frame_time_;
+  std::optional<double> open_run_since_;
+  int open_run_frames_ = 0;
   bool link_up_{false};
   bool frame_since_link_{false};
   std::optional<double> open_requested_at_;

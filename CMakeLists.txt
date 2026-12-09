@@ -160,6 +160,13 @@ if(BUILD_TESTING)
     target_compile_features(iii_drone_simulation_sim_gripper_safety_test PRIVATE cxx_std_17)
     target_include_directories(iii_drone_simulation_sim_gripper_safety_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   endif()
+  ament_add_gtest(iii_drone_simulation_false_latch_fault_test
+    test/false_latch_fault_test.cpp
+  )
+  if(TARGET iii_drone_simulation_false_latch_fault_test)
+    target_compile_features(iii_drone_simulation_false_latch_fault_test PRIVATE cxx_std_17)
+    target_include_directories(iii_drone_simulation_false_latch_fault_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  endif()
   find_package(ament_cmake_pytest REQUIRED)
 
   ament_add_pytest_test(iii_drone_simulation_launch_smoke_test
