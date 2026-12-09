@@ -16,16 +16,13 @@ from lifecycle_msgs.msg import Transition  # noqa: E402
 from iii_drone_interfaces.msg import GripperStatus  # noqa: E402
 from px4_msgs.msg import SimBatteryCharge  # noqa: E402
 
-DOMAIN = "87"  # away from a running SIM
-
 
 @pytest.fixture
 def node_process():
-    os.environ["ROS_DOMAIN_ID"] = DOMAIN
-    os.environ["ROS_AUTOMATIC_DISCOVERY_RANGE"] = "LOCALHOST"
+    # The session's own coordinated domain on this host (conftest).
     executable = os.path.join(
         get_package_prefix("iii_drone_simulation"), "lib", "iii_drone_simulation", "sim_charger_gripper_node")
-    process = subprocess.Popen([executable], env={**os.environ, "ROS_DOMAIN_ID": DOMAIN},
+    process = subprocess.Popen([executable], env=dict(os.environ),
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     yield process
     process.terminate()
