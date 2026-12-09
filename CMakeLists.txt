@@ -54,18 +54,6 @@ else()
   message(FATAL_ERROR "yaml-cpp target not found")
 endif()
 
-add_executable(depth_cam_to_mmwave src/depth_cam_to_mmwave.cpp)
-ament_target_dependencies(depth_cam_to_mmwave
-  rclcpp
-  sensor_msgs
-  iii_drone_core
-  iii_drone_configuration
-  iii_drone_interfaces
-  pcl_ros
-  pcl_conversions
-)
-install(TARGETS depth_cam_to_mmwave DESTINATION lib/${PROJECT_NAME})
-
 add_executable(sim_charger_gripper_node src/sim_charger_gripper_node.cpp)
 target_compile_features(sim_charger_gripper_node PRIVATE cxx_std_17)
 target_include_directories(sim_charger_gripper_node PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
