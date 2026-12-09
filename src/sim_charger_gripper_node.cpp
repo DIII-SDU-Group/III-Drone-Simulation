@@ -1,3 +1,4 @@
+#include <iii_drone_simulation/sim_false_latch_fault.hpp>
 #include <atomic>
 #include <algorithm>
 #include <chrono>
@@ -84,6 +85,8 @@ public:
     this->declare_parameter<std::string>("gz_command_topic", "/sim/charger_gripper/command");
     this->declare_parameter<std::string>("gz_state_topic", "/sim/charger_gripper/state");
     this->declare_parameter<double>("gz_state_timeout_s", 1.0);
+    // SIM qualification only: a false cable latch (sim_false_latch_fault.hpp).
+    this->declare_parameter<std::string>("fault_false_latch", "");
 
     this->status_publish_rate_hz_ = this->get_parameter("status_publish_rate_hz").as_double();
     this->sim_update_rate_hz_ = this->get_parameter("sim_update_rate_hz").as_double();
@@ -377,6 +380,10 @@ private:
     RCLCPP_INFO(
       this->get_logger(), "Gripper command %s received%s.", open ? "OPEN" : "CLOSE",
       operator_override ? " (operator override, GUI)" : "");
+    if (!open) {
+      std::lock_guard<std::mutex> lock(this->gz_state_mutex_);
+      this->false_latch_fault_.OnCloseRequested();
+    }
     const auto result = this->controller_->Request(
       open ? safety::kCommandOpen : safety::kCommandClose, MonotonicSeconds(), operator_override);
     response->gripper_command_response = result.code;
@@ -421,6 +428,7 @@ private:
     if (command == "open") {
       {
         std::lock_guard<std::mutex> lock(this->gz_state_mutex_);
+        this->false_latch_fault_.OnOpenWritten();
         this->state_ = State::Open;
         this->latched_ = false;
         this->triggered_ = false;
@@ -431,6 +439,11 @@ private:
     }
     {
       std::lock_guard<std::mutex> lock(this->gz_state_mutex_);
+      if (this->false_latch_fault_.SuppressRearm()) {
+        // The false latch keeps the Gazebo latch disarmed until the next
+        // CLOSE request (the periodic resend does not re-arm it).
+        return true;
+      }
       if (this->state_ == State::Open) {
         this->state_ = State::ArmedToClose;
       }
@@ -782,7 +795,34 @@ private:
     }
 
     iii_drone_interfaces::msg::GripperStatus gripper_status;
-    const bool latch_confirmed = this->LatchConfirmed();
+    const bool gazebo_latched = this->LatchConfirmed();
+    bool drop_gazebo_latch = false;
+    bool fault_active = false;
+    bool fault_charging = false;
+    bool latch_confirmed = gazebo_latched;
+    {
+      std::lock_guard<std::mutex> lock(this->gz_state_mutex_);
+      this->false_latch_fault_.Configure(this->get_parameter("fault_false_latch").as_string());
+      drop_gazebo_latch = this->false_latch_fault_.OnFrame(gazebo_latched);
+      fault_active = this->false_latch_fault_.active();
+      fault_charging = this->false_latch_fault_.ReportCharging();
+      latch_confirmed = this->false_latch_fault_.ReportedClosed(gazebo_latched);
+      if (drop_gazebo_latch) {
+        this->latched_ = false;
+        this->charging_power_w_ = 0.0;
+      }
+    }
+    if (drop_gazebo_latch) {
+      RCLCPP_WARN(
+        this->get_logger(),
+        "FAULT fault_false_latch=%s: dropping the Gazebo latch (nothing holds the vehicle) and reporting a "
+        "false latch.", this->get_parameter("fault_false_latch").as_string().c_str());
+      this->SendGzCommand("open");
+    }
+    if (fault_active) {
+      charging_power_w = fault_charging ? this->nominal_charging_power_w_ : 0.0;
+      state = fault_charging ? State::Charging : State::ArmedToClose;
+    }
     gripper_status.gripper_status =
       latch_confirmed ?
       iii_drone_interfaces::msg::GripperStatus::GRIPPER_STATUS_CLOSED :
@@ -844,6 +884,7 @@ private:
   bool last_logged_latched_{false};
   int64_t last_gz_log_steady_ns_{0};
   std::string latched_conductor_id_;
+  FalseLatchFault false_latch_fault_;
   mutable std::mutex gz_state_mutex_;
   double status_publish_rate_hz_{1.0};
   double sim_update_rate_hz_{50.0};
