@@ -33,7 +33,6 @@ from iii_drone_interfaces.msg import GripperCommandState  # noqa: E402
 from iii_drone_interfaces.srv import GripperCommand  # noqa: E402
 from px4_msgs.msg import VehicleLandDetected, VehicleLocalPositionSetpoint, VehicleStatus  # noqa: E402
 
-DOMAIN = "88"  # away from a running SIM and the rates test
 NODE = "/payload/charger_gripper/charger_gripper"
 
 
@@ -74,8 +73,7 @@ class FakeLatch:
 
 @pytest.fixture
 def env():
-    os.environ["ROS_DOMAIN_ID"] = DOMAIN
-    os.environ["ROS_AUTOMATIC_DISCOVERY_RANGE"] = "LOCALHOST"
+    # ROS: the session's own coordinated domain on this host (conftest).
     os.environ["GZ_PARTITION"] = f"iii_gripper_test_{uuid.uuid4().hex[:8]}"
     os.environ["GZ_IP"] = "127.0.0.1"
     rclpy.init()
