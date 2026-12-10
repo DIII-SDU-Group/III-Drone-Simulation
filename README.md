@@ -118,8 +118,11 @@ restarts the gateway process with a new DDS participant. Restart the gateway
 process to emulate that.
 
 **ROS domains.** Mirror the lab by publishing in the lab-side ROS domain
-(domain 0). SIM already runs the whole stack in domain 0, so run the gateway
-with `lab_domain_id` unset. HIL workstation adapters run in domain 42
+(domain 0). The SIM rehearsal (`tools/simulation/opti_track_rehearsal.sh`)
+passes `lab_domain_id` from `III_OPTI_TRACK_LAB_ROS_DOMAIN_ID` (default 0) and
+gives the relay the same value, so it also works when the SIM stack runs in
+another domain (an isolated workstation SIM); in domain 0 the gateway then
+publishes in its own domain. HIL workstation adapters run in domain 42
 (`setup/setup_hil.bash`); run the gateway in that environment with
 `lab_domain_id:=0`. The poses then leave through a separate DDS participant in
 domain 0, so domain 0 carries only the gateway topic, as in the lab, while
