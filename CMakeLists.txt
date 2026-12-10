@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.8)
 project(iii_drone_simulation)
 
+if(POLICY CMP0144)
+  cmake_policy(SET CMP0144 NEW)
+  set(CMAKE_POLICY_DEFAULT_CMP0144 NEW)
+endif()
+
 if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
@@ -49,20 +54,9 @@ else()
   message(FATAL_ERROR "yaml-cpp target not found")
 endif()
 
-add_executable(depth_cam_to_mmwave src/depth_cam_to_mmwave.cpp)
-ament_target_dependencies(depth_cam_to_mmwave
-  rclcpp
-  sensor_msgs
-  iii_drone_core
-  iii_drone_configuration
-  iii_drone_interfaces
-  pcl_ros
-  pcl_conversions
-)
-install(TARGETS depth_cam_to_mmwave DESTINATION lib/${PROJECT_NAME})
-
 add_executable(sim_charger_gripper_node src/sim_charger_gripper_node.cpp)
 target_compile_features(sim_charger_gripper_node PRIVATE cxx_std_17)
+target_include_directories(sim_charger_gripper_node PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 ament_target_dependencies(sim_charger_gripper_node
   rclcpp
   rclcpp_lifecycle
@@ -100,6 +94,7 @@ add_library(iii_drone_sim_charger_gripper_plugin SHARED
   src/sim_charger_gripper_plugin.cpp
 )
 target_compile_features(iii_drone_sim_charger_gripper_plugin PRIVATE cxx_std_17)
+target_include_directories(iii_drone_sim_charger_gripper_plugin PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(iii_drone_sim_charger_gripper_plugin
   PRIVATE
     ${III_DRONE_SIMULATION_GZ_SIM_TARGET}
@@ -117,6 +112,23 @@ install(TARGETS iii_drone_sim_charger_gripper_plugin DESTINATION lib)
 ############
 # Export information to downstream packages
 ament_python_install_package(${PROJECT_NAME})
+install(PROGRAMS
+  iii_drone_simulation/ground_truth_frame_broadcaster.py
+  DESTINATION lib/${PROJECT_NAME}
+  RENAME ground_truth_frame_broadcaster
+)
+
+install(PROGRAMS
+  iii_drone_simulation/rate_limited_image_relay.py
+  DESTINATION lib/${PROJECT_NAME}
+  RENAME rate_limited_image_relay
+)
+
+install(PROGRAMS
+  iii_drone_simulation/simulated_lab_mocap_gateway.py
+  DESTINATION lib/${PROJECT_NAME}
+  RENAME simulated_lab_mocap_gateway
+)
 
 # Export information to downstream packages
 if(ROS_DISTRO IN_LIST ROS_DISTROS)
@@ -132,10 +144,52 @@ install(DIRECTORY
 )
 
 if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(iii_drone_simulation_charger_gripper_jaws_test
+    test/charger_gripper_jaws_test.cpp
+  )
+  if(TARGET iii_drone_simulation_charger_gripper_jaws_test)
+    target_compile_features(iii_drone_simulation_charger_gripper_jaws_test PRIVATE cxx_std_17)
+    target_include_directories(iii_drone_simulation_charger_gripper_jaws_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(iii_drone_simulation_charger_gripper_jaws_test gz-math7::core)
+  endif()
+  ament_add_gtest(iii_drone_simulation_sim_gripper_safety_test
+    test/sim_gripper_safety_test.cpp
+  )
+  if(TARGET iii_drone_simulation_sim_gripper_safety_test)
+    target_compile_features(iii_drone_simulation_sim_gripper_safety_test PRIVATE cxx_std_17)
+    target_include_directories(iii_drone_simulation_sim_gripper_safety_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  endif()
+  ament_add_gtest(iii_drone_simulation_false_latch_fault_test
+    test/false_latch_fault_test.cpp
+  )
+  if(TARGET iii_drone_simulation_false_latch_fault_test)
+    target_compile_features(iii_drone_simulation_false_latch_fault_test PRIVATE cxx_std_17)
+    target_include_directories(iii_drone_simulation_false_latch_fault_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  endif()
   find_package(ament_cmake_pytest REQUIRED)
 
   ament_add_pytest_test(iii_drone_simulation_launch_smoke_test
     test/test_launch_smoke.py
+  )
+
+  # The node test picks its own coordinated ROS domains (never a live SIM/HIL
+  # domain) and keeps discovery on this host.
+  ament_add_pytest_test(iii_drone_simulation_lab_mocap_gateway_test
+    test/test_simulated_lab_mocap_gateway.py
+  )
+
+  # Its own ROS domain on this host (never a live SIM/HIL domain).
+  ament_add_pytest_test(iii_drone_simulation_charger_gripper_rates_test
+    test/test_sim_charger_gripper_rates.py
+  )
+
+  # The simulated node against a fake Gazebo latch (gz-transport only, no
+  # Gazebo server): lifecycle cycles and restarts never command OPEN, the
+  # OPEN gate and the commanded state.
+  ament_add_pytest_test(iii_drone_simulation_charger_gripper_safety_test
+    test/test_sim_charger_gripper_safety.py
+    TIMEOUT 240
   )
 endif()
 
