@@ -1,5 +1,6 @@
 import importlib.util
 from pathlib import Path
+import subprocess
 import xml.etree.ElementTree as ET
 
 import pytest
@@ -435,24 +436,46 @@ def test_sim_battery_drains_to_px4_low_warning_but_not_critical():
     assert "SIM_BAT_MIN_PCT 20" not in text
 
 
-def test_asset_airframe_matches_px4_romfs_copy():
-    asset_airframe = (
-        PACKAGE_ROOT
-        / "Gazebo-simulation-assets"
-        / "init.d-posix_airframes"
-        / "99999_gz_d4s_dc_drone"
+def test_asset_installer_installs_the_source_airframes(tmp_path):
+    """The SIM launcher's asset installer puts every source airframe into
+    PX4's ROMFS byte for byte and lists it once in the airframes'
+    CMakeLists.txt, also when it runs again. It runs into a temporary PX4
+    layout: the workspace's PX4 checkout holds only what an earlier install
+    run left there, so it is no reference."""
+    px4 = tmp_path / "PX4-Autopilot"
+    airframes_dir = px4 / "ROMFS" / "px4fmu_common" / "init.d-posix" / "airframes"
+    for directory in (
+        px4 / "Tools" / "simulation" / "gz" / "models",
+        px4 / "Tools" / "simulation" / "gz" / "worlds",
+        airframes_dir,
+    ):
+        directory.mkdir(parents=True)
+    # PX4's own list's shape: the custom range lists the D4S airframe already.
+    cmakelists = airframes_dir / "CMakeLists.txt"
+    cmakelists.write_text(
+        "px4_add_romfs_files(\n"
+        "\n"
+        "\t4001_gz_x500\n"
+        "\n"
+        "\t# [22000, 22999] Reserve for custom models\n"
+        "\t99999_gz_d4s_dc_drone\n"
+        ")\n"
     )
-    px4_airframe = (
-        WORKSPACE_ROOT
-        / "PX4-Autopilot"
-        / "ROMFS"
-        / "px4fmu_common"
-        / "init.d-posix"
-        / "airframes"
-        / "99999_gz_d4s_dc_drone"
-    )
+    installer = PACKAGE_ROOT / "scripts" / "install_gazebo_simulation_assets.sh"
 
-    assert px4_airframe.read_bytes() == asset_airframe.read_bytes()
+    for _ in range(2):
+        subprocess.run([str(installer), str(px4)], check=True, capture_output=True)
+
+    source_dir = PACKAGE_ROOT / "Gazebo-simulation-assets" / "init.d-posix_airframes"
+    sources = sorted(path for path in source_dir.iterdir() if path.is_file())
+    assert "99999_gz_d4s_dc_drone" in [source.name for source in sources]
+    listed = [line.strip() for line in cmakelists.read_text().splitlines()]
+    for source in sources:
+        assert (airframes_dir / source.name).read_bytes() == source.read_bytes()
+        assert listed.count(source.name) == 1
+    assert listed[0] == "px4_add_romfs_files("
+    assert listed[-1] == ")"
+    assert "4001_gz_x500" in listed
 
 
 def test_simulated_gripper_matches_the_controller_cable_gripper_frame():
