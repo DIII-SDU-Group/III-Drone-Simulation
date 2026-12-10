@@ -16,7 +16,6 @@ include(CTest)
 find_package(ament_cmake REQUIRED)
 find_package(ament_cmake_python REQUIRED)
 find_package(rclcpp REQUIRED)
-find_package(rclcpp_lifecycle REQUIRED)
 find_package(iii_drone_core REQUIRED)
 find_package(iii_drone_configuration REQUIRED)
 find_package(iii_drone_interfaces REQUIRED)
@@ -25,6 +24,9 @@ find_package(std_msgs REQUIRED)
 find_package(pcl_ros REQUIRED)
 find_package(pcl_conversions REQUIRED)
 find_package(px4_msgs REQUIRED)
+find_package(pluginlib REQUIRED)
+find_package(rclcpp_lifecycle REQUIRED)
+find_package(magnetic_charger_gripper_sim REQUIRED)
 find_package(gz-plugin2 REQUIRED COMPONENTS register)
 find_package(gz-common5 REQUIRED COMPONENTS io)
 find_package(gz-math7 REQUIRED)
@@ -54,21 +56,26 @@ else()
   message(FATAL_ERROR "yaml-cpp target not found")
 endif()
 
-add_executable(sim_charger_gripper_node src/sim_charger_gripper_node.cpp)
-target_compile_features(sim_charger_gripper_node PRIVATE cxx_std_17)
-target_include_directories(sim_charger_gripper_node PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-ament_target_dependencies(sim_charger_gripper_node
+# The simulated charger/gripper board is magnetic_charger_gripper_sim
+# (src/magnetic-charger-gripper-ros2); III adds its bench interlock to it as a
+# pluginlib plugin (bench_interlock_plugins.xml). The Gazebo latch it drives
+# is the system plugin below.
+add_library(iii_drone_simulation_bench_interlock SHARED src/iii_bench_interlock.cpp)
+target_compile_features(iii_drone_simulation_bench_interlock PRIVATE cxx_std_17)
+target_include_directories(iii_drone_simulation_bench_interlock PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+ament_target_dependencies(iii_drone_simulation_bench_interlock
   rclcpp
   rclcpp_lifecycle
-  std_msgs
+  pluginlib
   iii_drone_interfaces
-  px4_msgs
+  magnetic_charger_gripper_sim
 )
-target_link_libraries(sim_charger_gripper_node
-  ${III_DRONE_SIMULATION_GZ_MSGS_TARGET}
-  ${III_DRONE_SIMULATION_GZ_TRANSPORT_TARGET}
+pluginlib_export_plugin_description_file(magnetic_charger_gripper_sim bench_interlock_plugins.xml)
+install(TARGETS iii_drone_simulation_bench_interlock
+  ARCHIVE DESTINATION lib
+  LIBRARY DESTINATION lib
+  RUNTIME DESTINATION bin
 )
-install(TARGETS sim_charger_gripper_node DESTINATION lib/${PROJECT_NAME})
 
 add_library(iii_drone_mmwave_conductor_sensor_plugin SHARED
   src/mmwave_conductor_sensor_plugin.cpp
@@ -153,19 +160,12 @@ if(BUILD_TESTING)
     target_include_directories(iii_drone_simulation_charger_gripper_jaws_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(iii_drone_simulation_charger_gripper_jaws_test gz-math7::core)
   endif()
-  ament_add_gtest(iii_drone_simulation_sim_gripper_safety_test
-    test/sim_gripper_safety_test.cpp
+  ament_add_gtest(iii_drone_simulation_bench_interlock_test
+    test/bench_interlock_test.cpp
   )
-  if(TARGET iii_drone_simulation_sim_gripper_safety_test)
-    target_compile_features(iii_drone_simulation_sim_gripper_safety_test PRIVATE cxx_std_17)
-    target_include_directories(iii_drone_simulation_sim_gripper_safety_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  endif()
-  ament_add_gtest(iii_drone_simulation_false_latch_fault_test
-    test/false_latch_fault_test.cpp
-  )
-  if(TARGET iii_drone_simulation_false_latch_fault_test)
-    target_compile_features(iii_drone_simulation_false_latch_fault_test PRIVATE cxx_std_17)
-    target_include_directories(iii_drone_simulation_false_latch_fault_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  if(TARGET iii_drone_simulation_bench_interlock_test)
+    target_compile_features(iii_drone_simulation_bench_interlock_test PRIVATE cxx_std_17)
+    target_include_directories(iii_drone_simulation_bench_interlock_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   endif()
   find_package(ament_cmake_pytest REQUIRED)
 
@@ -179,17 +179,11 @@ if(BUILD_TESTING)
     test/test_simulated_lab_mocap_gateway.py
   )
 
-  # Its own ROS domain on this host (never a live SIM/HIL domain).
-  ament_add_pytest_test(iii_drone_simulation_charger_gripper_rates_test
-    test/test_sim_charger_gripper_rates.py
-  )
-
-  # The simulated node against a fake Gazebo latch (gz-transport only, no
-  # Gazebo server): lifecycle cycles and restarts never command OPEN, the
-  # OPEN gate and the commanded state.
-  ament_add_pytest_test(iii_drone_simulation_charger_gripper_safety_test
-    test/test_sim_charger_gripper_safety.py
-    TIMEOUT 240
+  # The simulated board (magnetic_charger_gripper_sim) loads III's bench
+  # interlock plugin and refuses a bench OPEN on the cable.
+  ament_add_pytest_test(iii_drone_simulation_bench_interlock_plugin_test
+    test/test_bench_interlock_plugin.py
+    TIMEOUT 120
   )
 endif()
 

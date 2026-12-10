@@ -33,6 +33,9 @@
   <depend>iii_drone_interfaces</depend>
   <depend>pcl_ros</depend>
   <depend>px4_msgs</depend>
+  <depend>pluginlib</depend>
+  <depend>magnetic_charger_gripper_sim</depend>
+  <exec_depend>magnetic_charger_gripper_interfaces</exec_depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
   <exec_depend>image_transport</exec_depend>

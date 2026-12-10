@@ -227,15 +227,6 @@ def test_ground_truth_tf_converts_gazebo_enu_to_iii_world():
     assert converted[6] == pytest.approx(1.0, abs=1e-12)
 
 
-def test_sim_gripper_gazebo_callback_is_thread_safe_and_wall_time_throttled():
-    source = (PACKAGE_ROOT / "src" / "sim_charger_gripper_node.cpp").read_text()
-
-    assert "gz_state_mutex_" in source
-    assert "last_gz_log_steady_ns_" in source
-    assert "std::chrono::steady_clock" in source
-    assert "RCLCPP_INFO_THROTTLE" not in source
-
-
 def test_tf_launch_uses_frame_ids_from_configuration(tmp_path, monkeypatch):
     _isolate_runtime_state(tmp_path, monkeypatch)
 
