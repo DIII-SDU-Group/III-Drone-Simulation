@@ -78,7 +78,8 @@ class RateLimitedImageRelay(Node):
         message = (
             f"No camera input for {stale_for:.1f}s; restarting the relay DDS participant"
         )
-        self.get_logger().error(message)
+        # Once per process: the raise ends it, and the launch respawns the relay.
+        self.get_logger().error(message)  # log: once (the process exits right after)
         raise RuntimeError(message)
 
 
