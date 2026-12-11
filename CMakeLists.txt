@@ -21,6 +21,7 @@ find_package(iii_drone_configuration REQUIRED)
 find_package(iii_drone_interfaces REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(rosgraph_msgs REQUIRED)
 find_package(pcl_ros REQUIRED)
 find_package(pcl_conversions REQUIRED)
 find_package(px4_msgs REQUIRED)
@@ -94,6 +95,14 @@ target_link_libraries(iii_drone_sim_charger_gripper_plugin
 )
 install(TARGETS iii_drone_sim_charger_gripper_plugin DESTINATION lib)
 
+# The coarse simulation clock for Python nodes on simulation time
+# (clock_throttle.hpp): /clock at most 25 times per simulated second.
+add_executable(clock_throttle src/clock_throttle_node.cpp)
+target_compile_features(clock_throttle PRIVATE cxx_std_17)
+target_include_directories(clock_throttle PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+ament_target_dependencies(clock_throttle rclcpp rosgraph_msgs)
+install(TARGETS clock_throttle DESTINATION lib/${PROJECT_NAME})
+
 ############
 # Install ##
 ############
@@ -139,6 +148,13 @@ if(BUILD_TESTING)
     target_compile_features(iii_drone_simulation_charger_gripper_jaws_test PRIVATE cxx_std_17)
     target_include_directories(iii_drone_simulation_charger_gripper_jaws_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(iii_drone_simulation_charger_gripper_jaws_test gz-math7::core)
+  endif()
+  ament_add_gtest(iii_drone_simulation_clock_throttle_test
+    test/clock_throttle_test.cpp
+  )
+  if(TARGET iii_drone_simulation_clock_throttle_test)
+    target_compile_features(iii_drone_simulation_clock_throttle_test PRIVATE cxx_std_17)
+    target_include_directories(iii_drone_simulation_clock_throttle_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   endif()
   find_package(ament_cmake_pytest REQUIRED)
 

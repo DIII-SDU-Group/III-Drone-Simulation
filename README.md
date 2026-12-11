@@ -16,6 +16,10 @@ This package provides:
 ### Launch Files
 
 - `launch/sim_assets.launch.py`: starts the simulated Gazebo asset bridge nodes, including `/clock`
+  (Gazebo's, one sample per 4 ms physics step) and `clock_throttle`, the coarse
+  simulation clock `/simulation/clock_coarse`: `/clock` passed on at most 25
+  times per simulated second, for the Python nodes on simulation time
+  (`src/clock_throttle_node.cpp`, `include/iii_drone_simulation/clock_throttle.hpp`)
 - `launch/tf_sim.launch.py`: starts static transform publishers and the drone frame broadcaster for simulation
 
 These launch files are the main integration points consumed by the larger III launch stack when simulation mode is enabled.
