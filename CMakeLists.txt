@@ -54,7 +54,7 @@ else()
 endif()
 
 # The simulated charger/gripper board is magnetic_charger_gripper_sim
-# (src/magnetic-charger-gripper-ros2): the real driver talks protocol v2 to it.
+# (src/magnetic-charger-gripper-ros2): the real driver talks protocol 2.1 to it.
 # The Gazebo latch it drives is the system plugin below.
 
 add_library(iii_drone_mmwave_conductor_sensor_plugin SHARED
