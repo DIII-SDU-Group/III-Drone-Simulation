@@ -8,6 +8,11 @@ from iii_drone_configuration.schema_utils import resolve_active_parameter_file, 
 
 
 HIL_RATE_LIMITED_CAMERA_TOPIC = "/simulation/local/cable_camera/image_rate_limited"
+# Gazebo's /clock (250 Hz) passed on at most this often per simulated second.
+# Python nodes on simulation time take it instead of /clock (the supervision
+# remaps them): handling 250 samples a second took most of a core per node.
+COARSE_CLOCK_TOPIC = "/simulation/clock_coarse"
+COARSE_CLOCK_RATE_HZ = 25.0
 
 def _resolve_ros_params_file() -> str:
     seed_runtime_configuration("sim")
@@ -48,6 +53,18 @@ def generate_launch_description():
         name='clock_gz_bridge',
         arguments=["/clock@rosgraph_msgs/msg/Clock[gz.msgs.Clock"],
         parameters=_parameter_sources(),
+    )
+
+    # Not on simulation time itself: it only passes /clock samples on.
+    clock_throttle = Node(
+        package="iii_drone_simulation",
+        executable="clock_throttle",
+        name="clock_throttle",
+        parameters=[{
+            "input_topic": "/clock",
+            "output_topic": COARSE_CLOCK_TOPIC,
+            "rate_hz": COARSE_CLOCK_RATE_HZ,
+        }],
     )
 
     camera_gz_bridge = Node(
@@ -176,4 +193,5 @@ def generate_launch_description():
         ground_truth_odometry_gz_bridge,
         mmwave_labels_gz_bridge,
         conductor_id_map_gz_bridge,
+        clock_throttle,
     ])

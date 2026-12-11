@@ -100,6 +100,10 @@ def generate_launch_description():
     ground_truth_world_to_drone = Node(
         package="iii_drone_simulation",
         executable="ground_truth_frame_broadcaster",
+        # A Python node on simulation time: the coarse clock (sim_assets'
+        # clock_throttle), not Gazebo's 250 Hz /clock. Its transforms carry
+        # the odometry's own stamps.
+        remappings=[("/clock", "/simulation/clock_coarse")],
         parameters=[
             {
                 "use_sim_time": True,

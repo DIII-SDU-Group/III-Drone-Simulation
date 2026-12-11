@@ -65,7 +65,7 @@ def test_simulation_launch_files_generate_descriptions(tmp_path, monkeypatch):
 
     assert isinstance(sim_assets_description, LaunchDescription)
     assert isinstance(tf_description, LaunchDescription)
-    assert len(sim_assets_description.entities) == 15
+    assert len(sim_assets_description.entities) == 16
     assert len(tf_description.entities) == 8
 
 
@@ -91,6 +91,7 @@ def test_sim_assets_launch_contains_expected_bridge_nodes(tmp_path, monkeypatch)
         "ground_truth_odometry_gz_bridge",
         "mmwave_labels_gz_bridge",
         "conductor_id_map_gz_bridge",
+        "clock_throttle",
     ]
     assert [node._Node__package for node in nodes] == [
         "ros_gz_bridge",
@@ -104,6 +105,7 @@ def test_sim_assets_launch_contains_expected_bridge_nodes(tmp_path, monkeypatch)
         "ros_gz_bridge",
         "ros_gz_bridge",
         "ros_gz_bridge",
+        "iii_drone_simulation",
     ]
     assert nodes[2]._ExecuteLocal__respawn is True
     assert nodes[2]._ExecuteLocal__respawn_delay == 1.0
@@ -123,6 +125,17 @@ def test_sim_assets_launch_contains_expected_bridge_nodes(tmp_path, monkeypatch)
     assert nodes[10]._Node__arguments == [
         "/simulation/ground_truth/conductor_id_map@std_msgs/msg/String[gz.msgs.StringMsg"
     ]
+    # The coarse simulation clock for Python nodes on simulation time.
+    assert nodes[11]._Node__node_executable == "clock_throttle"
+    def plain(value):
+        # launch_ros keeps a string value as its YAML text ("/clock\n...\n").
+        if isinstance(value, (tuple, list)):
+            return "".join(sub.text for sub in value).replace("\n...\n", "")
+        return value
+
+    (throttle_parameters,) = nodes[11]._Node__parameters
+    assert {plain(key): plain(value) for key, value in throttle_parameters.items()} == {
+        "input_topic": "/clock", "output_topic": "/simulation/clock_coarse", "rate_hz": 25.0}
     # Only lossless PNG frames cross the HIL link; raw frames stay local.
     launch_source = (Path(__file__).resolve().parents[1] / "launch" / "sim_assets.launch.py").read_text()
     assert '"output_topic": HIL_RATE_LIMITED_CAMERA_TOPIC' in launch_source
@@ -244,6 +257,10 @@ def test_tf_launch_uses_frame_ids_from_configuration(tmp_path, monkeypatch):
     assert nodes[3]._Node__node_executable == "drone_frame_broadcaster"
     assert nodes[4]._Node__package == "iii_drone_simulation"
     assert nodes[4]._Node__node_executable == "ground_truth_frame_broadcaster"
+    # A Python node on simulation time takes the coarse clock, not the 250 Hz /clock.
+    text = lambda subs: "".join(sub.text for sub in subs)
+    assert [(text(src), text(dst)) for src, dst in nodes[4]._Node__remappings] == [
+        ("/clock", "/simulation/clock_coarse")]
 
 
 def test_hil_launcher_leaves_world_to_drone_to_the_pi():
