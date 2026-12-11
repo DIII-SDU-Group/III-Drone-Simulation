@@ -7,7 +7,7 @@
     Simulation assets for the III-Drone system.
   </description>
   <maintainer email="ffn@sdu.dk">ffn</maintainer>
-  <license>Proprietary</license>
+  <license>MIT</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>
   <buildtool_depend>ament_cmake_python</buildtool_depend>

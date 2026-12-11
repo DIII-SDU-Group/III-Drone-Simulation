@@ -166,3 +166,7 @@ colcon test-result --verbose
 - keep launch-file configuration reads explicit and deterministic
 - document any new required simulation parameter keys in this README
 - add launch smoke coverage when adding new simulated nodes or bridges
+
+## License
+
+MIT, see [LICENSE](LICENSE).
